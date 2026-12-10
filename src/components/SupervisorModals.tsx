@@ -10,6 +10,7 @@ import {
   Settings,
   ShieldCheck,
   Sliders,
+  User,
   X,
 } from "lucide-react";
 import { GENSET_UNITS } from "@/lib/gensetSpecs";
@@ -17,30 +18,55 @@ import { GensetId, PlantSettings, UnitThresholds } from "@/types/genset";
 
 interface RoleLoginModalProps {
   open: boolean;
-  expectedPin: string;
   onClose: () => void;
-  onUnlockSupervisor: () => void;
+  onAuthenticated: (actorName: string) => void;
 }
 
 export function RoleLoginModal({
   open,
-  expectedPin,
   onClose,
-  onUnlockSupervisor,
+  onAuthenticated,
 }: RoleLoginModalProps) {
+  const [actorName, setActorName] = useState("Supervisor WTP");
   const [pin, setPin] = useState("");
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
 
-  const handleSubmit = () => {
-    if (pin.trim() === expectedPin) {
+  const handleSubmit = async () => {
+    if (!pin.trim()) {
+      setError("Masukkan PIN Supervisor.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "login",
+          pin: pin.trim(),
+          actorName: actorName.trim() || "Supervisor WTP",
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        actorName?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? "PIN Supervisor tidak sesuai.");
+        return;
+      }
       setPin("");
-      setError(null);
-      onUnlockSupervisor();
+      onAuthenticated(data.actorName || actorName.trim() || "Supervisor WTP");
       onClose();
-    } else {
-      setError("PIN Supervisor tidak sesuai.");
+    } catch {
+      setError("Gagal menghubungi server autentikasi.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -60,10 +86,10 @@ export function RoleLoginModal({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-slate-900">
-                Masuk Mode Supervisor
+                Login Mode Supervisor
               </h3>
               <p className="text-[11px] text-slate-500">
-                Akses edit/hapus log, close temuan, PM & threshold alarm
+                Verifikasi server-side (HttpOnly session + Audit Trail)
               </p>
             </div>
           </div>
@@ -76,31 +102,51 @@ export function RoleLoginModal({
           </button>
         </div>
 
-        <label className="mb-1.5 block text-xs font-bold text-slate-700">
-          Masukkan PIN Supervisor
-        </label>
-        <input
-          type="password"
-          inputMode="numeric"
-          placeholder="••••"
-          value={pin}
-          onChange={(e) => {
-            setPin(e.target.value);
-            setError(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") handleSubmit();
-          }}
-          className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-center font-mono text-lg font-black tracking-[0.4em] text-slate-900 focus:border-sky-500 focus:bg-white focus:outline-none"
-        />
+        <div className="space-y-3">
+          <div>
+            <label className="mb-1 block text-xs font-bold text-slate-700">
+              Nama Supervisor (Untuk Audit Log)
+            </label>
+            <div className="relative">
+              <User className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Contoh: Hendra (Spv WTP)"
+                value={actorName}
+                onChange={(e) => setActorName(e.target.value)}
+                className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 pr-3 pl-9 text-xs font-semibold text-slate-900 focus:border-sky-500 focus:bg-white focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-bold text-slate-700">
+              PIN Supervisor
+            </label>
+            <input
+              type="password"
+              inputMode="numeric"
+              placeholder="••••"
+              value={pin}
+              onChange={(e) => {
+                setPin(e.target.value);
+                setError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleSubmit();
+              }}
+              className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-center font-mono text-lg font-black tracking-[0.4em] text-slate-900 focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
+          </div>
+        </div>
 
         {error && (
           <p className="mt-2 text-xs font-bold text-rose-600">{error}</p>
         )}
 
-        <p className="mt-2.5 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+        <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
           PIN default awal: <strong className="font-mono text-slate-800">1234</strong>{" "}
-          (dapat diubah di menu Pengaturan Supervisor).
+          (diverifikasi di server, dapat diubah di menu Pengaturan).
         </p>
 
         <div className="mt-5 flex justify-end gap-2">
@@ -113,11 +159,12 @@ export function RoleLoginModal({
           </button>
           <button
             type="button"
+            disabled={busy}
             onClick={handleSubmit}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50"
           >
             <ShieldCheck className="h-4 w-4" />
-            Aktifkan Supervisor
+            {busy ? "Memverifikasi..." : "Aktifkan Supervisor"}
           </button>
         </div>
       </div>
@@ -130,7 +177,7 @@ interface PlantSettingsModalProps {
   settings: PlantSettings;
   supabaseEnabled: boolean;
   onClose: () => void;
-  onSaveSettings: (next: PlantSettings) => void;
+  onSaveSettings: (next: PlantSettings) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -145,6 +192,9 @@ export function PlantSettingsModal({
   const [draft, setDraft] = useState<PlantSettings>(settings);
   const [activeUnit, setActiveUnit] = useState<GensetId>("GS-1");
   const [testingAlert, setTestingAlert] = useState(false);
+  const [currentPin, setCurrentPin] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [changingPin, setChangingPin] = useState(false);
 
   if (!open) return null;
 
@@ -180,12 +230,45 @@ export function PlantSettingsModal({
       if (data.ok) {
         onNotify("Pesan tes berhasil dikirim ke Telegram!");
       } else {
-        onNotify(`Gagal kirim tes Telegram: ${data.error ?? "Periksa Token/Chat ID"}`);
+        onNotify(
+          `Gagal kirim tes Telegram: ${data.error ?? "Periksa Token/Chat ID"}`
+        );
       }
     } catch {
       onNotify("Gagal menghubungi endpoint alert Telegram.");
     } finally {
       setTestingAlert(false);
+    }
+  };
+
+  const handleChangePin = async () => {
+    if (!currentPin.trim() || newPin.trim().length < 4) {
+      onNotify("Isi PIN lama dan PIN baru minimal 4 karakter.");
+      return;
+    }
+    setChangingPin(true);
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "changePin",
+          currentPin: currentPin.trim(),
+          newPin: newPin.trim(),
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        onNotify(data.error ?? "Gagal mengubah PIN Supervisor.");
+      } else {
+        setCurrentPin("");
+        setNewPin("");
+        onNotify("PIN Supervisor berhasil diperbarui di server.");
+      }
+    } catch {
+      onNotify("Gagal terhubung ke server.");
+    } finally {
+      setChangingPin(false);
     }
   };
 
@@ -205,11 +288,10 @@ export function PlantSettingsModal({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-slate-900">
-                Pengaturan Supervisor — Threshold, PM & Alert
+                Pengaturan Supervisor — Threshold, PM & Keamanan
               </h3>
               <p className="text-xs text-slate-500">
-                Kalibrasi batas alarm per tipe engine, interval PM, PIN, dan
-                notifikasi kritis
+                Dilindungi sesi server-side + otomatis tercatat pada Audit Trail
               </p>
             </div>
           </div>
@@ -241,12 +323,10 @@ export function PlantSettingsModal({
               </div>
               {!supabaseEnabled && (
                 <p className="mt-0.5 text-[11px] leading-relaxed">
-                  Untuk sinkronisasi real-time permanen antar semua HP operator
-                  & laptop supervisor di Vercel, jalankan{" "}
-                  <code>supabase/schema.sql</code> di proyek Supabase lalu
-                  tambahkan <code>SUPABASE_URL</code> dan{" "}
+                  Jalankan <code>supabase/schema.sql</code> di proyek Supabase
+                  lalu tambahkan <code>SUPABASE_URL</code> dan{" "}
                   <code>SUPABASE_SERVICE_ROLE_KEY</code> di Vercel Environment
-                  Variables.
+                  Variables untuk sinkronisasi permanen.
                 </p>
               )}
             </div>
@@ -302,11 +382,11 @@ export function PlantSettingsModal({
                   </label>
                   <input
                     type="number"
-                    step={key.includes("freq") || key.includes("batt") ? "0.1" : "1"}
-                    value={th[key]}
-                    onChange={(e) =>
-                      updateTh(key, Number(e.target.value) || 0)
+                    step={
+                      key.includes("freq") || key.includes("batt") ? "0.1" : "1"
                     }
+                    value={th[key]}
+                    onChange={(e) => updateTh(key, Number(e.target.value) || 0)}
                     className="h-9 w-full rounded-lg border border-slate-300 bg-slate-50 px-2 font-bold text-slate-900 tabular-nums focus:border-sky-500 focus:bg-white focus:outline-none"
                   />
                 </div>
@@ -381,21 +461,46 @@ export function PlantSettingsModal({
             </div>
           </div>
 
-          {/* Supervisor PIN */}
+          {/* Server-Side PIN Change */}
           <div className="rounded-xl border border-slate-200 p-3.5">
             <div className="mb-2 flex items-center gap-1.5 font-extrabold text-slate-900">
               <Lock className="h-3.5 w-3.5 text-slate-600" />
-              PIN Akses Supervisor
+              Ubah PIN Supervisor (Disimpan Aman di Server)
             </div>
-            <input
-              type="text"
-              minLength={4}
-              value={draft.supervisorPin}
-              onChange={(e) =>
-                setDraft({ ...draft, supervisorPin: e.target.value })
-              }
-              className="h-9 w-40 rounded-lg border border-slate-300 px-3 font-mono font-bold text-slate-900"
-            />
+            <div className="flex flex-wrap items-end gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                  PIN Lama
+                </label>
+                <input
+                  type="password"
+                  placeholder="••••"
+                  value={currentPin}
+                  onChange={(e) => setCurrentPin(e.target.value)}
+                  className="h-9 w-32 rounded-lg border border-slate-300 px-2.5 font-mono font-bold"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                  PIN Baru (min 4)
+                </label>
+                <input
+                  type="password"
+                  placeholder="••••"
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value)}
+                  className="h-9 w-32 rounded-lg border border-slate-300 px-2.5 font-mono font-bold"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={changingPin}
+                onClick={handleChangePin}
+                className="h-9 rounded-lg bg-slate-800 px-3.5 text-[11px] font-bold text-white hover:bg-slate-700 disabled:opacity-50"
+              >
+                {changingPin ? "Menyimpan..." : "Update PIN"}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -409,8 +514,8 @@ export function PlantSettingsModal({
           </button>
           <button
             type="button"
-            onClick={() => {
-              onSaveSettings(draft);
+            onClick={async () => {
+              await onSaveSettings(draft);
               onClose();
             }}
             className="rounded-xl bg-slate-900 px-5 py-2 text-xs font-bold text-white hover:bg-slate-800"

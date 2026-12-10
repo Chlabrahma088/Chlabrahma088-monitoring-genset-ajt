@@ -1,87 +1,56 @@
 import { NextRequest, NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import os from "os";
-import path from "path";
+import { getSupervisorSessionFromRequest } from "@/lib/serverAuth";
 import {
-  DEFAULT_PLANT_SETTINGS,
-  DEFAULT_UNIT_THRESHOLDS,
-} from "@/lib/gensetSpecs";
-import {
-  fetchSettingsFromSupabase,
-  isSupabaseConfigured,
-  saveSettingsToSupabase,
-} from "@/lib/supabaseRest";
+  appendAuditLog,
+  mergePlantSettings,
+  readServerSettings,
+  stripSecretSettings,
+  writeServerSettings,
+} from "@/lib/serverStore";
+import { isSupabaseConfigured } from "@/lib/supabaseRest";
 import { PlantSettings } from "@/types/genset";
 
-const DATA_DIR =
-  process.env.VERCEL === "1"
-    ? path.join(os.tmpdir(), "genset-ajt-data")
-    : path.join(process.cwd(), "data");
-const SETTINGS_FILE = path.join(DATA_DIR, "plant-settings.json");
-
-function mergeSettings(raw: Partial<PlantSettings> | null): PlantSettings {
-  if (!raw) return DEFAULT_PLANT_SETTINGS;
-  return {
-    supervisorPin:
-      typeof raw.supervisorPin === "string" && raw.supervisorPin.trim().length >= 4
-        ? raw.supervisorPin.trim()
-        : DEFAULT_PLANT_SETTINGS.supervisorPin,
-    telegramBotToken:
-      typeof raw.telegramBotToken === "string" ? raw.telegramBotToken.trim() : "",
-    telegramChatId:
-      typeof raw.telegramChatId === "string" ? raw.telegramChatId.trim() : "",
-    autoAlertCritical: Boolean(raw.autoAlertCritical),
-    thresholds: {
-      "GS-1": { ...DEFAULT_UNIT_THRESHOLDS["GS-1"], ...(raw.thresholds?.["GS-1"] ?? {}) },
-      "GS-2": { ...DEFAULT_UNIT_THRESHOLDS["GS-2"], ...(raw.thresholds?.["GS-2"] ?? {}) },
-      "GS-3": { ...DEFAULT_UNIT_THRESHOLDS["GS-3"], ...(raw.thresholds?.["GS-3"] ?? {}) },
-    },
-  };
-}
-
 export async function GET() {
-  if (isSupabaseConfigured()) {
-    const cloud = await fetchSettingsFromSupabase();
-    if (cloud) {
-      return NextResponse.json({
-        settings: mergeSettings(cloud),
-        source: "supabase",
-      });
-    }
-  }
-
-  try {
-    const raw = await fs.readFile(SETTINGS_FILE, "utf-8");
-    return NextResponse.json({
-      settings: mergeSettings(JSON.parse(raw) as Partial<PlantSettings>),
-      source: "server",
-    });
-  } catch {
-    return NextResponse.json({
-      settings: DEFAULT_PLANT_SETTINGS,
-      source: "default",
-    });
-  }
+  const { settings, source } = await readServerSettings();
+  return NextResponse.json({
+    settings: stripSecretSettings(settings),
+    source,
+  });
 }
 
 export async function POST(req: NextRequest) {
+  const session = getSupervisorSessionFromRequest(req);
+  if (!session) {
+    return NextResponse.json(
+      {
+        error:
+          "Akses ditolak. Diperlukan sesi Supervisor untuk menyimpan pengaturan.",
+      },
+      { status: 401 }
+    );
+  }
+
   try {
     const body = (await req.json()) as { settings?: Partial<PlantSettings> };
-    const merged = mergeSettings(body.settings ?? null);
+    const { settings: existing } = await readServerSettings();
+    const merged = mergePlantSettings(
+      {
+        ...body.settings,
+        supervisorPin: existing.supervisorPin, // PIN changes go exclusively through /api/auth
+      },
+      existing.supervisorPin
+    );
 
-    if (isSupabaseConfigured()) {
-      await saveSettingsToSupabase(merged);
-    }
-
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true });
-      await fs.writeFile(SETTINGS_FILE, JSON.stringify(merged, null, 2), "utf-8");
-    } catch {
-      // Ignore readonly fs on serverless
-    }
+    await writeServerSettings(merged);
+    await appendAuditLog({
+      actor: session.actorName,
+      role: "supervisor",
+      action: "UPDATE_SETTINGS",
+      summary: `${session.actorName} memperbarui pengaturan threshold alarm / interval PM / alert Telegram.`,
+    });
 
     return NextResponse.json({
-      settings: merged,
+      settings: stripSecretSettings(merged),
       source: isSupabaseConfigured() ? "supabase" : "server",
     });
   } catch (err) {

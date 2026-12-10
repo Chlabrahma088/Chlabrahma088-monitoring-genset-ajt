@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { promises as fs } from "fs";
-import os from "os";
 import path from "path";
 import { DEFAULT_GENSET_LOGS } from "@/data/starterLogs";
 import {
@@ -11,6 +10,8 @@ import {
   evaluateAnomalies,
   getEffectiveKw,
 } from "@/lib/gensetSpecs";
+import { getSupervisorSessionFromRequest } from "@/lib/serverAuth";
+import { SERVER_DATA_DIR, appendAuditLog } from "@/lib/serverStore";
 import {
   deleteLogFromSupabase,
   fetchLogsFromSupabase,
@@ -20,11 +21,7 @@ import {
 } from "@/lib/supabaseRest";
 import { GensetId, GensetLogRecord, ShiftName } from "@/types/genset";
 
-const DATA_DIR =
-  process.env.VERCEL === "1"
-    ? path.join(os.tmpdir(), "genset-ajt-data")
-    : path.join(process.cwd(), "data");
-const DB_FILE = path.join(DATA_DIR, "genset-logs.json");
+const DB_FILE = path.join(SERVER_DATA_DIR, "genset-logs.json");
 
 function isGensetId(val: unknown): val is GensetId {
   return val === "GS-1" || val === "GS-2" || val === "GS-3";
@@ -185,7 +182,7 @@ async function readLocalRecords(): Promise<{
 
 async function writeLocalRecords(records: GensetLogRecord[]): Promise<boolean> {
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.mkdir(SERVER_DATA_DIR, { recursive: true });
     await fs.writeFile(DB_FILE, JSON.stringify(records, null, 2), "utf-8");
     return true;
   } catch {
@@ -221,11 +218,32 @@ export async function POST(req: NextRequest) {
       id?: string;
     };
 
+    const session = getSupervisorSessionFromRequest(req);
     const useCloud = isSupabaseConfigured();
+
+    // Server-side guard for privileged operations
+    if (
+      body.action === "delete" ||
+      body.action === "clear" ||
+      body.action === "reset"
+    ) {
+      if (!session) {
+        return NextResponse.json(
+          { error: "Akses ditolak. Diperlukan sesi Supervisor." },
+          { status: 401 }
+        );
+      }
+    }
 
     if (body.action === "reset") {
       if (useCloud) await replaceAllLogsInSupabase(DEFAULT_GENSET_LOGS);
       await writeLocalRecords(DEFAULT_GENSET_LOGS);
+      await appendAuditLog({
+        actor: session!.actorName,
+        role: "supervisor",
+        action: "RESET_LOGS",
+        summary: `${session!.actorName} mereset database ke 12 record starter.`,
+      });
       return NextResponse.json({
         records: DEFAULT_GENSET_LOGS,
         source: useCloud ? "supabase" : "default",
@@ -236,6 +254,12 @@ export async function POST(req: NextRequest) {
     if (body.action === "clear") {
       if (useCloud) await replaceAllLogsInSupabase([]);
       const persisted = await writeLocalRecords([]);
+      await appendAuditLog({
+        actor: session!.actorName,
+        role: "supervisor",
+        action: "CLEAR_LOGS",
+        summary: `${session!.actorName} mengosongkan seluruh log monitoring.`,
+      });
       return NextResponse.json({
         records: [],
         source: useCloud
@@ -254,8 +278,18 @@ export async function POST(req: NextRequest) {
     let nextRecords = [...baseRecords];
 
     if (body.action === "delete" && typeof body.id === "string") {
+      const target = nextRecords.find((r) => r.id === body.id);
       nextRecords = nextRecords.filter((r) => r.id !== body.id);
       if (useCloud) await deleteLogFromSupabase(body.id);
+      await appendAuditLog({
+        actor: session!.actorName,
+        role: "supervisor",
+        action: "DELETE_LOG",
+        unitId: target?.unitId,
+        summary: target
+          ? `Menghapus log ${GENSET_UNITS[target.unitId].name} (${target.date} ${target.time}, ${target.kw} kW).`
+          : `Menghapus log ${body.id}.`,
+      });
     } else if (body.action === "upsert" && body.record) {
       const normalized = normalizeRecord(body.record);
       if (!normalized) {
@@ -265,14 +299,61 @@ export async function POST(req: NextRequest) {
         );
       }
       const idx = nextRecords.findIndex((r) => r.id === normalized.id);
-      if (idx >= 0) nextRecords[idx] = normalized;
-      else nextRecords.push(normalized);
+      if (idx >= 0) {
+        // Updating existing record requires Supervisor session
+        if (!session) {
+          return NextResponse.json(
+            {
+              error:
+                "Akses ditolak. Mengubah record atau status temuan memerlukan sesi Supervisor.",
+            },
+            { status: 401 }
+          );
+        }
+        const prev = nextRecords[idx];
+        nextRecords[idx] = normalized;
+        if (prev.findingResolved !== normalized.findingResolved) {
+          await appendAuditLog({
+            actor: session.actorName,
+            role: "supervisor",
+            action: normalized.findingResolved
+              ? "RESOLVE_FINDING"
+              : "REOPEN_FINDING",
+            unitId: normalized.unitId,
+            summary: `${normalized.findingResolved ? "Menutup" : "Membuka kembali"} temuan ${GENSET_UNITS[normalized.unitId].name} (${normalized.date} ${normalized.time}).`,
+          });
+        } else {
+          await appendAuditLog({
+            actor: session.actorName,
+            role: "supervisor",
+            action: "UPDATE_LOG",
+            unitId: normalized.unitId,
+            summary: `Mengedit log ${GENSET_UNITS[normalized.unitId].name} (${normalized.date} ${normalized.time}, ${normalized.kw} kW).`,
+          });
+        }
+      } else {
+        // Creating a new log is allowed for both Operator & Supervisor
+        nextRecords.push(normalized);
+        await appendAuditLog({
+          actor: session?.actorName || normalized.operator || "Operator",
+          role: session ? "supervisor" : "operator",
+          action: "CREATE_LOG",
+          unitId: normalized.unitId,
+          summary: `Input log baru ${GENSET_UNITS[normalized.unitId].name} (${normalized.kw} kW, HM ${normalized.hourMeter} j${normalized.anomalies.length > 0 ? `, ${normalized.anomalies.length} temuan` : ""}).`,
+        });
+      }
       if (useCloud) await upsertLogToSupabase(normalized);
     } else if (body.action === "replace" && Array.isArray(body.records)) {
       nextRecords = body.records
         .map(normalizeRecord)
         .filter((x): x is GensetLogRecord => x !== null);
       if (useCloud) await replaceAllLogsInSupabase(nextRecords);
+      await appendAuditLog({
+        actor: session?.actorName || "Operator",
+        role: session ? "supervisor" : "operator",
+        action: "CREATE_LOG",
+        summary: `Sinkronisasi/impor ${nextRecords.length} log monitoring.`,
+      });
     } else {
       return NextResponse.json(
         { error: "Action tidak dikenali." },

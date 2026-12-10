@@ -3,6 +3,7 @@
 import Image from "next/image";
 import {
   ChangeEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -24,11 +25,13 @@ import {
   Settings,
   ShieldCheck,
   Upload,
+  Wrench,
   X,
   Zap,
 } from "lucide-react";
 import { AnalyticsDashboardTab } from "@/components/AnalyticsDashboardTab";
 import { GoogleSheetsModal } from "@/components/GoogleSheetsModal";
+import { MaintenanceAuditTab } from "@/components/MaintenanceAuditTab";
 import { MonthlyReportTab } from "@/components/MonthlyReportTab";
 import { RawLogsTab } from "@/components/RawLogsTab";
 import {
@@ -61,11 +64,14 @@ import {
   recordsToCsv,
 } from "@/lib/spreadsheet";
 import {
+  AuditLogEntry,
   EquipmentCheckKey,
   GensetFormState,
   GensetId,
   GensetLogRecord,
   PlantSettings,
+  PmServiceRecord,
+  PmServiceTier,
   UserRole,
 } from "@/types/genset";
 
@@ -74,7 +80,7 @@ const STORAGE_KEY_SETTINGS = "genset_ajt_settings_v1";
 const STORAGE_KEY_SHEETS_URL = "genset_ajt_sheets_script_url_v1";
 const STORAGE_KEY_SHEET_LINK = "genset_ajt_sheets_doc_url_v1";
 
-type ActiveTab = "input" | "dashboard" | "report" | "logs";
+type ActiveTab = "input" | "dashboard" | "maintenance" | "report" | "logs";
 
 function subscribeOnlineStatus(callback: () => void) {
   window.addEventListener("online", callback);
@@ -95,8 +101,11 @@ function getServerOnlineSnapshot() {
 
 export function GensetApp() {
   const [records, setRecords] = useState<GensetLogRecord[]>(DEFAULT_GENSET_LOGS);
+  const [pmRecords, setPmRecords] = useState<PmServiceRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [settings, setSettings] = useState<PlantSettings>(DEFAULT_PLANT_SETTINGS);
   const [userRole, setUserRole] = useState<UserRole>("operator");
+  const [supervisorName, setSupervisorName] = useState<string>("");
   const [supabaseEnabled, setSupabaseEnabled] = useState(false);
   const [dataSource, setDataSource] = useState<
     "starter" | "local" | "server" | "supabase"
@@ -104,6 +113,9 @@ export function GensetApp() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("input");
   const [selectedMonth, setSelectedMonth] = useState<string>("2026-12");
   const [selectedUnit, setSelectedUnit] = useState<"ALL" | GensetId>("ALL");
+  const [preselectedPmUnit, setPreselectedPmUnit] = useState<GensetId | null>(
+    null
+  );
 
   const [form, setForm] = useState<GensetFormState>(() =>
     createDefaultFormState("GS-1", DEFAULT_GENSET_LOGS, "2026-12-10", "14:00")
@@ -130,10 +142,21 @@ export function GensetApp() {
     getServerOnlineSnapshot
   );
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3600);
-  };
+  }, []);
+
+  const refreshAuditLogs = useCallback(() => {
+    fetch("/api/audit")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.entries)) {
+          setAuditLogs(data.entries);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const now = new Date();
@@ -191,6 +214,17 @@ export function GensetApp() {
       // Ignore malformed local storage
     }
 
+    // Restore server-verified Supervisor session
+    fetch("/api/auth")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.authenticated && data.role === "supervisor") {
+          setUserRole("supervisor");
+          setSupervisorName(data.actorName || "Supervisor");
+        }
+      })
+      .catch(() => {});
+
     fetch("/api/logs")
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -221,7 +255,18 @@ export function GensetApp() {
         }
       })
       .catch(() => {});
-  }, []);
+
+    fetch("/api/maintenance")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.records)) {
+          setPmRecords(data.records);
+        }
+      })
+      .catch(() => {});
+
+    refreshAuditLogs();
+  }, [refreshAuditLogs]);
 
   useEffect(() => {
     if (!simulating) return;
@@ -262,54 +307,172 @@ export function GensetApp() {
     return () => clearInterval(timer);
   }, [simulating]);
 
+  const handleLogoutSupervisor = async () => {
+    try {
+      await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "logout" }),
+      });
+    } catch {}
+    setUserRole("operator");
+    setSupervisorName("");
+    refreshAuditLogs();
+    showToast("Sesi Supervisor ditutup — beralih ke Mode Operator.");
+  };
+
   const persistRecords = async (
     nextRecords: GensetLogRecord[],
     apiPayload: Record<string, unknown>
-  ) => {
-    setRecords(nextRecords);
-    setDataSource(apiPayload.action === "reset" ? "starter" : "local");
-    try {
-      localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify(nextRecords));
-    } catch {
-      // Ignore quota
-    }
-
+  ): Promise<boolean> => {
     try {
       const res = await fetch("/api/logs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(apiPayload),
       });
+      if (res.status === 401) {
+        setUserRole("operator");
+        setSupervisorName("");
+        setRoleModalOpen(true);
+        showToast("Sesi Supervisor diperlukan untuk aksi ini.");
+        return false;
+      }
       if (res.ok) {
         const data = (await res.json()) as {
+          records?: GensetLogRecord[];
           source?: "supabase" | "server" | "local" | "default";
         };
+        const finalList = Array.isArray(data.records)
+          ? data.records
+          : nextRecords;
+        setRecords(finalList);
+        localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify(finalList));
         if (data.source && apiPayload.action !== "reset") {
           setDataSource(data.source === "default" ? "starter" : data.source);
+        } else if (apiPayload.action === "reset") {
+          setDataSource("starter");
         }
+        refreshAuditLogs();
+        if (sheetsScriptUrl && isOnline) {
+          pushLogsToAppsScript(sheetsScriptUrl, finalList).catch(() => {});
+        }
+        return true;
       }
     } catch {
-      // Offline mode
+      // Offline fallback for non-destructive local storage
+      setRecords(nextRecords);
+      setDataSource("local");
+      try {
+        localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify(nextRecords));
+      } catch {}
+      return true;
     }
-
-    if (sheetsScriptUrl && isOnline) {
-      pushLogsToAppsScript(sheetsScriptUrl, nextRecords).catch(() => {});
-    }
+    return false;
   };
 
   const handleSaveSettings = async (next: PlantSettings) => {
-    setSettings(next);
     try {
-      localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(next));
-    } catch {}
-    try {
-      await fetch("/api/settings", {
+      const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: next }),
       });
-    } catch {}
-    showToast("Pengaturan threshold, PM & notifikasi berhasil disimpan.");
+      if (res.status === 401) {
+        setUserRole("operator");
+        setSupervisorName("");
+        setRoleModalOpen(true);
+        showToast("Sesi Supervisor berakhir. Silakan login ulang.");
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as { settings?: PlantSettings };
+        const saved = data.settings ?? next;
+        setSettings(saved);
+        localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(saved));
+        refreshAuditLogs();
+        showToast("Pengaturan threshold, PM & notifikasi berhasil disimpan.");
+      }
+    } catch {
+      showToast("Gagal menyimpan pengaturan ke server.");
+    }
+  };
+
+  const handleCreatePmRecord = async (draft: {
+    date: string;
+    unitId: GensetId;
+    pmTier: PmServiceTier;
+    hourMeter: number;
+    technician: string;
+    vendorOrTeam: string;
+    partsReplaced: string[];
+    oilLiters: number;
+    notes: string;
+  }): Promise<boolean> => {
+    try {
+      const res = await fetch("/api/maintenance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "create", record: draft }),
+      });
+      if (res.status === 401) {
+        setUserRole("operator");
+        setSupervisorName("");
+        setRoleModalOpen(true);
+        showToast("Sesi Supervisor diperlukan untuk mencatat PM.");
+        return false;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        showToast(err.error ?? "Gagal mencatat service PM.");
+        return false;
+      }
+      const data = (await res.json()) as {
+        records?: PmServiceRecord[];
+        settings?: PlantSettings | null;
+      };
+      if (Array.isArray(data.records)) setPmRecords(data.records);
+      if (data.settings) {
+        setSettings(data.settings);
+        localStorage.setItem(
+          STORAGE_KEY_SETTINGS,
+          JSON.stringify(data.settings)
+        );
+      }
+      refreshAuditLogs();
+      showToast(
+        `${draft.pmTier} ${GENSET_UNITS[draft.unitId].name} berhasil dicatat ke Logbook PM.`
+      );
+      return true;
+    } catch {
+      showToast("Gagal menghubungi server maintenance.");
+      return false;
+    }
+  };
+
+  const handleDeletePmRecord = async (id: string) => {
+    try {
+      const res = await fetch("/api/maintenance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete", id }),
+      });
+      if (res.status === 401) {
+        setUserRole("operator");
+        setSupervisorName("");
+        setRoleModalOpen(true);
+        showToast("Sesi Supervisor diperlukan.");
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as { records?: PmServiceRecord[] };
+        if (Array.isArray(data.records)) setPmRecords(data.records);
+        refreshAuditLogs();
+        showToast("Catatan service PM dihapus.");
+      }
+    } catch {
+      showToast("Gagal menghapus catatan PM.");
+    }
   };
 
   const effectiveKw = useMemo(
@@ -422,22 +585,9 @@ export function GensetApp() {
     showToast("Seluruh 6 item pengecekan equipment diset NORMAL.");
   };
 
-  const handleMarkPmCompleted = async (unitId: GensetId) => {
-    const currentHm = getLastHourMeter(unitId, records);
-    const nextSettings: PlantSettings = {
-      ...settings,
-      thresholds: {
-        ...settings.thresholds,
-        [unitId]: {
-          ...settings.thresholds[unitId],
-          lastServiceHm: currentHm,
-        },
-      },
-    };
-    await handleSaveSettings(nextSettings);
-    showToast(
-      `Service PM ${GENSET_UNITS[unitId].name} dicatat selesai pada HM ${currentHm.toFixed(1)} Jam.`
-    );
+  const handleOpenPmFromTab1 = (unitId: GensetId) => {
+    setPreselectedPmUnit(unitId);
+    setActiveTab("maintenance");
   };
 
   const handleResetForm = () => {
@@ -483,10 +633,14 @@ export function GensetApp() {
     };
 
     const nextRecords = [...records, newRecord];
-    await persistRecords(nextRecords, { action: "upsert", record: newRecord });
+    const ok = await persistRecords(nextRecords, {
+      action: "upsert",
+      record: newRecord,
+    });
+    if (!ok) return;
+
     setSelectedMonth(newRecord.date.slice(0, 7));
 
-    // Dispatch automatic Telegram alert on critical anomalies if configured
     if (
       settings.autoAlertCritical &&
       settings.telegramBotToken &&
@@ -513,7 +667,7 @@ export function GensetApp() {
       photoDataUrl: null,
     }));
     showToast(
-      `Data ${spec.name} (${effectiveKw.toFixed(1)} kW) berhasil disimpan ke log monitoring.`
+      `Data ${spec.name} (${effectiveKw.toFixed(1)} kW) berhasil disimpan & tercatat di Audit Trail.`
     );
   };
 
@@ -530,16 +684,18 @@ export function GensetApp() {
     const nextRecords = exists
       ? records.map((r) => (r.id === record.id ? record : r))
       : [...records, record];
-    await persistRecords(nextRecords, { action: "upsert", record });
-    showToast(
-      exists ? "Record monitoring diperbarui." : "Record baru ditambahkan."
-    );
+    const ok = await persistRecords(nextRecords, { action: "upsert", record });
+    if (ok) {
+      showToast(
+        exists ? "Record monitoring diperbarui." : "Record baru ditambahkan."
+      );
+    }
   };
 
   const handleDeleteRecord = async (id: string) => {
     const nextRecords = records.filter((r) => r.id !== id);
-    await persistRecords(nextRecords, { action: "delete", id });
-    showToast("Record monitoring dihapus.");
+    const ok = await persistRecords(nextRecords, { action: "delete", id });
+    if (ok) showToast("Record monitoring dihapus.");
   };
 
   const handleToggleFindingStatus = async (id: string) => {
@@ -550,12 +706,17 @@ export function GensetApp() {
       findingResolved: !target.findingResolved,
     };
     const nextRecords = records.map((r) => (r.id === id ? updated : r));
-    await persistRecords(nextRecords, { action: "upsert", record: updated });
-    showToast(
-      updated.findingResolved
-        ? "Status temuan ditandai Selesai (Resolved)."
-        : "Status temuan dibuka kembali (Open)."
-    );
+    const ok = await persistRecords(nextRecords, {
+      action: "upsert",
+      record: updated,
+    });
+    if (ok) {
+      showToast(
+        updated.findingResolved
+          ? "Status temuan ditandai Selesai (Resolved)."
+          : "Status temuan dibuka kembali (Open)."
+      );
+    }
   };
 
   const handleCopyShiftWa = async () => {
@@ -631,11 +792,13 @@ export function GensetApp() {
         return;
       }
       const nextRecords = [...records, ...imported];
-      await persistRecords(nextRecords, {
+      const ok = await persistRecords(nextRecords, {
         action: "replace",
         records: nextRecords,
       });
-      showToast(`Berhasil mengimpor ${imported.length} log dari Excel / CSV.`);
+      if (ok) {
+        showToast(`Berhasil mengimpor ${imported.length} log dari Excel / CSV.`);
+      }
     } catch {
       showToast("Gagal membaca file Excel / CSV.");
     } finally {
@@ -644,20 +807,25 @@ export function GensetApp() {
   };
 
   const handleImportJson = async (imported: GensetLogRecord[]) => {
-    await persistRecords(imported, { action: "replace", records: imported });
-    showToast(`Berhasil memuat ${imported.length} record dari backup JSON.`);
+    const ok = await persistRecords(imported, {
+      action: "replace",
+      records: imported,
+    });
+    if (ok) {
+      showToast(`Berhasil memuat ${imported.length} record dari backup JSON.`);
+    }
   };
 
   const handleClearAll = async () => {
-    await persistRecords([], { action: "clear" });
-    showToast("Seluruh log monitoring telah dikosongkan.");
+    const ok = await persistRecords([], { action: "clear" });
+    if (ok) showToast("Seluruh log monitoring telah dikosongkan.");
   };
 
   const handleConfirmReset = async () => {
-    await persistRecords(DEFAULT_GENSET_LOGS, { action: "reset" });
+    const ok = await persistRecords(DEFAULT_GENSET_LOGS, { action: "reset" });
     setResetModalOpen(false);
     setMobileMenuOpen(false);
-    showToast("Data dikembalikan ke 12 record starter terkalibrasi.");
+    if (ok) showToast("Data dikembalikan ke 12 record starter terkalibrasi.");
   };
 
   const handleToggleSimulation = () => {
@@ -690,20 +858,21 @@ export function GensetApp() {
         </div>
       )}
 
-      {/* Role Login Modal */}
+      {/* Server-Verified Supervisor Login Modal */}
       <RoleLoginModal
         open={roleModalOpen}
-        expectedPin={settings.supervisorPin}
         onClose={() => setRoleModalOpen(false)}
-        onUnlockSupervisor={() => {
+        onAuthenticated={(actorName) => {
           setUserRole("supervisor");
+          setSupervisorName(actorName);
+          refreshAuditLogs();
           showToast(
-            "Mode Supervisor aktif — edit/hapus, threshold, & close temuan terbuka."
+            `Mode Supervisor aktif (${actorName}) — sesi server-side berlaku 12 jam.`
           );
         }}
       />
 
-      {/* Plant Settings Modal (Supervisor Only) */}
+      {/* Plant Settings Modal */}
       <PlantSettingsModal
         open={settingsModalOpen}
         settings={settings}
@@ -731,7 +900,7 @@ export function GensetApp() {
               <strong>{form.hourMeter.toFixed(1)} Jam</strong>) lebih kecil dari
               catatan terakhir unit {GENSET_UNITS[form.unitId].name} (
               <strong>{lastHmForUnit.toFixed(1)} Jam</strong>). Apakah Anda
-              yakin angka odometer ini sudah benar (misal backdate log)?
+              yakin angka odometer ini sudah benar?
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button
@@ -797,8 +966,11 @@ export function GensetApp() {
                   Menu Monitoring Genset
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Mode: {userRole === "supervisor" ? "Supervisor" : "Operator"}{" "}
-                  • {records.length} log • {isOnline ? "Online" : "Offline"}
+                  Mode:{" "}
+                  {userRole === "supervisor"
+                    ? `Supervisor (${supervisorName || "Aktif"})`
+                    : "Operator"}{" "}
+                  • {records.length} log
                 </p>
               </div>
               <button
@@ -816,8 +988,7 @@ export function GensetApp() {
                 onClick={() => {
                   setMobileMenuOpen(false);
                   if (userRole === "supervisor") {
-                    setUserRole("operator");
-                    showToast("Beralih ke Mode Operator.");
+                    handleLogoutSupervisor();
                   } else {
                     setRoleModalOpen(true);
                   }
@@ -830,8 +1001,8 @@ export function GensetApp() {
                   <KeyRound className="h-4 w-4 text-amber-300" />
                 )}
                 {userRole === "supervisor"
-                  ? "Mode Supervisor Aktif (Klik ke Operator)"
-                  : "Masuk Mode Supervisor (PIN)"}
+                  ? "Logout Supervisor (Ke Mode Operator)"
+                  : "Login Mode Supervisor (PIN)"}
               </button>
 
               {userRole === "supervisor" && (
@@ -844,7 +1015,7 @@ export function GensetApp() {
                   className="flex w-full items-center gap-3 rounded-xl bg-amber-50 px-4 py-3 text-left text-xs font-bold text-amber-950 ring-1 ring-amber-200"
                 >
                   <Settings className="h-4 w-4 text-amber-600" />
-                  Pengaturan Threshold, PM & Alert
+                  Pengaturan Threshold, PM & PIN
                 </button>
               )}
 
@@ -1029,8 +1200,7 @@ export function GensetApp() {
               type="button"
               onClick={() => {
                 if (userRole === "supervisor") {
-                  setUserRole("operator");
-                  showToast("Beralih ke Mode Operator.");
+                  handleLogoutSupervisor();
                 } else {
                   setRoleModalOpen(true);
                 }
@@ -1046,14 +1216,16 @@ export function GensetApp() {
               ) : (
                 <KeyRound className="h-3.5 w-3.5 text-slate-500" />
               )}
-              {userRole === "supervisor" ? "Supervisor" : "Operator"}
+              {userRole === "supervisor"
+                ? supervisorName || "Supervisor"
+                : "Operator"}
             </button>
 
             {userRole === "supervisor" && (
               <button
                 type="button"
                 onClick={() => setSettingsModalOpen(true)}
-                title="Pengaturan Threshold, PM & Alert"
+                title="Pengaturan Threshold, PM & PIN"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
               >
                 <Settings className="h-3.5 w-3.5" />
@@ -1166,26 +1338,26 @@ export function GensetApp() {
 
       {/* Main Content Container */}
       <main className="mx-auto max-w-7xl space-y-5 px-3.5 pt-4 sm:px-6 sm:pt-6 lg:px-8">
-        {/* Desktop 4-Tab Navigation Bar */}
+        {/* Desktop 5-Tab Navigation Bar */}
         <div className="no-print hidden items-center justify-between gap-4 md:flex">
-          <div className="inline-flex gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xs">
+          <div className="inline-flex flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xs">
             <button
               type="button"
               onClick={() => setActiveTab("input")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
                 activeTab === "input"
                   ? "bg-slate-900 text-white shadow-xs"
                   : "text-slate-600 hover:bg-slate-100"
               }`}
             >
               <Zap className="h-4 w-4" />
-              Input & Live Telemetry
+              Telemetry
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab("dashboard")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
                 activeTab === "dashboard"
                   ? "bg-slate-900 text-white shadow-xs"
                   : "text-slate-600 hover:bg-slate-100"
@@ -1202,8 +1374,21 @@ export function GensetApp() {
 
             <button
               type="button"
+              onClick={() => setActiveTab("maintenance")}
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                activeTab === "maintenance"
+                  ? "bg-slate-900 text-white shadow-xs"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <Wrench className="h-4 w-4" />
+              Maintenance & Audit
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab("report")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
                 activeTab === "report"
                   ? "bg-slate-900 text-white shadow-xs"
                   : "text-slate-600 hover:bg-slate-100"
@@ -1216,14 +1401,14 @@ export function GensetApp() {
             <button
               type="button"
               onClick={() => setActiveTab("logs")}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
                 activeTab === "logs"
                   ? "bg-slate-900 text-white shadow-xs"
                   : "text-slate-600 hover:bg-slate-100"
               }`}
             >
               <Database className="h-4 w-4" />
-              Data Mentah ({records.length})
+              Data ({records.length})
             </button>
           </div>
 
@@ -1237,7 +1422,8 @@ export function GensetApp() {
         {/* Starter Dataset Banner */}
         {IS_STARTER_DATASET &&
           dataSource === "starter" &&
-          activeTab !== "input" && (
+          activeTab !== "input" &&
+          activeTab !== "maintenance" && (
             <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-950">
               <span className="flex items-center gap-2">
                 <Activity className="h-4 w-4 shrink-0 text-sky-600" />
@@ -1275,7 +1461,7 @@ export function GensetApp() {
             onChangeField={handleFieldChange}
             onToggleEquipment={handleToggleEquipment}
             onSetAllEquipmentNormal={handleSetAllEquipmentNormal}
-            onMarkPmCompleted={handleMarkPmCompleted}
+            onMarkPmCompleted={handleOpenPmFromTab1}
             onResetForm={handleResetForm}
             onCopyWa={handleCopyShiftWa}
             onSaveRecord={handleSaveTelemetryClick}
@@ -1301,7 +1487,23 @@ export function GensetApp() {
           />
         )}
 
-        {/* TAB 3 */}
+        {/* TAB 3: MAINTENANCE LOGBOOK & AUDIT TRAIL */}
+        {activeTab === "maintenance" && (
+          <MaintenanceAuditTab
+            pmList={pmList}
+            pmRecords={pmRecords}
+            auditLogs={auditLogs}
+            userRole={userRole}
+            preselectedPmUnit={preselectedPmUnit}
+            onClearPreselectedPmUnit={() => setPreselectedPmUnit(null)}
+            onRequestSupervisor={() => setRoleModalOpen(true)}
+            onCreatePmRecord={handleCreatePmRecord}
+            onDeletePmRecord={handleDeletePmRecord}
+            onRefreshAudit={refreshAuditLogs}
+          />
+        )}
+
+        {/* TAB 4: LAPORAN BULANAN */}
         {activeTab === "report" && (
           <MonthlyReportTab
             analytics={reportAnalytics}
@@ -1314,7 +1516,7 @@ export function GensetApp() {
           />
         )}
 
-        {/* TAB 4 */}
+        {/* TAB 5: DATA MENTAH */}
         {activeTab === "logs" && (
           <RawLogsTab
             records={records}
@@ -1334,9 +1536,9 @@ export function GensetApp() {
         )}
       </main>
 
-      {/* Mobile Bottom App Bar */}
+      {/* Mobile 5-Tab Bottom App Bar */}
       <nav className="no-print pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur-md md:hidden">
-        <div className="grid grid-cols-4 px-1 py-1.5">
+        <div className="grid grid-cols-5 px-1 py-1.5">
           <button
             type="button"
             onClick={() => setActiveTab("input")}
@@ -1346,7 +1548,7 @@ export function GensetApp() {
                 : "text-slate-500"
             }`}
           >
-            <Zap className="h-5 w-5" />
+            <Zap className="h-4 w-4" />
             Telemetry
           </button>
 
@@ -1359,11 +1561,24 @@ export function GensetApp() {
                 : "text-slate-500"
             }`}
           >
-            <BarChart3 className="h-5 w-5" />
-            Dashboard
+            <BarChart3 className="h-4 w-4" />
+            Analisa
             {totalOpenFindings > 0 && (
-              <span className="absolute top-1 right-4 h-2 w-2 rounded-full bg-rose-500" />
+              <span className="absolute top-1 right-3 h-2 w-2 rounded-full bg-rose-500" />
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("maintenance")}
+            className={`flex flex-col items-center gap-0.5 rounded-xl py-1.5 text-[10px] font-bold transition ${
+              activeTab === "maintenance"
+                ? "bg-sky-50 text-sky-700"
+                : "text-slate-500"
+            }`}
+          >
+            <Wrench className="h-4 w-4" />
+            PM/Audit
           </button>
 
           <button
@@ -1375,7 +1590,7 @@ export function GensetApp() {
                 : "text-slate-500"
             }`}
           >
-            <FileText className="h-5 w-5" />
+            <FileText className="h-4 w-4" />
             Laporan
           </button>
 
@@ -1388,7 +1603,7 @@ export function GensetApp() {
                 : "text-slate-500"
             }`}
           >
-            <Database className="h-5 w-5" />
+            <Database className="h-4 w-4" />
             Data ({records.length})
           </button>
         </div>

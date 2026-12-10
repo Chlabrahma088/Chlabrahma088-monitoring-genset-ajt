@@ -1,4 +1,9 @@
-import { GensetLogRecord, PlantSettings } from "@/types/genset";
+import {
+  AuditLogEntry,
+  GensetLogRecord,
+  PlantSettings,
+  PmServiceRecord,
+} from "@/types/genset";
 
 function getSupabaseConfig(): { url: string; key: string } | null {
   const url = process.env.SUPABASE_URL?.trim();
@@ -87,10 +92,13 @@ export async function replaceAllLogsInSupabase(
   const cfg = getSupabaseConfig();
   if (!cfg) return false;
   try {
-    const delRes = await fetch(`${cfg.url}/rest/v1/genset_logs?id=neq.__none__`, {
-      method: "DELETE",
-      headers: makeHeaders(cfg.key),
-    });
+    const delRes = await fetch(
+      `${cfg.url}/rest/v1/genset_logs?id=neq.__none__`,
+      {
+        method: "DELETE",
+        headers: makeHeaders(cfg.key),
+      }
+    );
     if (!delRes.ok) return false;
     if (records.length === 0) return true;
 
@@ -148,6 +156,109 @@ export async function saveSettingsToSupabase(
         id: "default",
         payload: settings,
         updated_at: new Date().toISOString(),
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchPmFromSupabase(): Promise<PmServiceRecord[] | null> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/pm_maintenance_logs?select=payload&order=date.desc,created_at.desc`,
+      { headers: makeHeaders(cfg.key), cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as { payload?: PmServiceRecord }[];
+    return rows
+      .map((r) => r.payload)
+      .filter((x): x is PmServiceRecord => Boolean(x));
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertPmToSupabase(
+  record: PmServiceRecord
+): Promise<boolean> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return false;
+  try {
+    const res = await fetch(`${cfg.url}/rest/v1/pm_maintenance_logs`, {
+      method: "POST",
+      headers: {
+        ...makeHeaders(cfg.key),
+        Prefer: "resolution=merge-duplicates",
+      },
+      body: JSON.stringify({
+        id: record.id,
+        date: record.date,
+        unit_id: record.unitId,
+        payload: record,
+        created_at: record.createdAt,
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function deletePmFromSupabase(id: string): Promise<boolean> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return false;
+  try {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/pm_maintenance_logs?id=eq.${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+        headers: makeHeaders(cfg.key),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAuditFromSupabase(): Promise<AuditLogEntry[] | null> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/audit_logs?select=payload&order=timestamp.desc&limit=200`,
+      { headers: makeHeaders(cfg.key), cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as { payload?: AuditLogEntry }[];
+    return rows
+      .map((r) => r.payload)
+      .filter((x): x is AuditLogEntry => Boolean(x));
+  } catch {
+    return null;
+  }
+}
+
+export async function insertAuditToSupabase(
+  entry: AuditLogEntry
+): Promise<boolean> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return false;
+  try {
+    const res = await fetch(`${cfg.url}/rest/v1/audit_logs`, {
+      method: "POST",
+      headers: makeHeaders(cfg.key),
+      body: JSON.stringify({
+        id: entry.id,
+        timestamp: entry.timestamp,
+        actor: entry.actor,
+        role: entry.role,
+        action: entry.action,
+        payload: entry,
       }),
     });
     return res.ok;

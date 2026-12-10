@@ -38,11 +38,53 @@ export interface UnitThresholds {
 }
 
 export interface PlantSettings {
-  supervisorPin: string;
+  supervisorPin?: string; // Server-only secret; omitted in public GET responses
   thresholds: Record<GensetId, UnitThresholds>;
   telegramBotToken: string;
   telegramChatId: string;
   autoAlertCritical: boolean;
+}
+
+export type PmServiceTier = "PM 250" | "PM 500" | "PM 1000" | "Corrective";
+
+export interface PmServiceRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  unitId: GensetId;
+  pmTier: PmServiceTier;
+  hourMeter: number;
+  technician: string;
+  vendorOrTeam: string;
+  partsReplaced: string[];
+  oilLiters: number;
+  notes: string;
+  loggedBy: string;
+  createdAt: string;
+}
+
+export type AuditActionType =
+  | "LOGIN_SUPERVISOR"
+  | "LOGOUT_SUPERVISOR"
+  | "CHANGE_PIN"
+  | "CREATE_LOG"
+  | "UPDATE_LOG"
+  | "DELETE_LOG"
+  | "RESOLVE_FINDING"
+  | "REOPEN_FINDING"
+  | "CLEAR_LOGS"
+  | "RESET_LOGS"
+  | "RECORD_PM"
+  | "DELETE_PM"
+  | "UPDATE_SETTINGS";
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  role: UserRole;
+  action: AuditActionType;
+  unitId?: GensetId;
+  summary: string;
 }
 
 export interface GensetUnitSpec {
