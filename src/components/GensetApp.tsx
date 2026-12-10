@@ -24,8 +24,6 @@ import {
   Settings,
   ShieldCheck,
   Upload,
-  Wifi,
-  WifiOff,
   X,
   Zap,
 } from "lucide-react";
@@ -1026,21 +1024,6 @@ export function GensetApp() {
 
           {/* Desktop Full Toolbar */}
           <div className="hidden items-center gap-2 md:flex">
-            <span
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1 ${
-                isOnline
-                  ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
-                  : "bg-amber-50 text-amber-700 ring-amber-200"
-              }`}
-            >
-              {isOnline ? (
-                <Wifi className="h-3 w-3" />
-              ) : (
-                <WifiOff className="h-3 w-3" />
-              )}
-              {isOnline ? "Online" : "Offline"}
-            </span>
-
             {/* Role Pill */}
             <button
               type="button"
